@@ -1,7 +1,8 @@
+mod input;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    io::{self, BufRead, Write},
+    io::{self, BufRead, Read, Write},
     process::ExitCode,
 };
 
@@ -79,14 +80,20 @@ fn run() -> Result<(), String> {
     let [path] = args.as_slice() else {
         return Err("usage: atto-tooling-mcp FACTS.json".into());
     };
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = input::bytes(
+        input::open_file(path).map_err(|e| e.to_string())?,
+        1024 * 1024,
+    )
+    .map_err(|e| e.to_string())?;
     let facts: BTreeMap<String, String> =
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     let mut session = Session::default();
     let mut out = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if let Some(response) = session.handle(&line, &facts) {
+    let mut stdin = io::stdin().lock();
+    let mut buffer = Vec::new();
+    while read_record(&mut stdin, &mut buffer, 64 * 1024).map_err(|e| e.to_string())? {
+        let line = std::str::from_utf8(&buffer).map_err(|e| e.to_string())?;
+        if let Some(response) = session.handle(line, &facts) {
             writeln!(out, "{response}")
                 .and_then(|_| out.flush())
                 .map_err(|e| e.to_string())?;
@@ -103,6 +110,21 @@ fn main() -> ExitCode {
         }
     }
 }
+/// Read one LF-delimited record without buffering an unbounded line.
+fn read_record(input: &mut impl BufRead, buffer: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
+    buffer.clear();
+    let read = (&mut *input)
+        .take(limit as u64 + 1)
+        .read_until(b'\n', buffer)?;
+    if read > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("record exceeds {limit} bytes"),
+        ));
+    }
+    Ok(read != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

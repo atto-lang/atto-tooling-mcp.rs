@@ -24,3 +24,7 @@ Run the tests with `cargo test --locked`.
 ## Current scope
 
 Indexes are local, fixed at startup and read-only. Index generation, coverage adapters and HTTP transport are future work. See the [MCP stdio specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
+
+## Input limits
+
+File inputs must be regular files and are limited to 1 MiB per file. Each JSON-RPC input record is limited to 64 KiB.
