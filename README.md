@@ -28,3 +28,5 @@ Indexes are local, fixed at startup and read-only. Index generation, coverage ad
 ## Input limits
 
 File inputs must be regular files and are limited to 1 MiB per file. Each JSON-RPC input record is limited to 64 KiB.
+
+Fact IDs must be unique after JSON string decoding. Duplicate IDs (including escaped aliases) reject the entire input before a session is served. Tool access requires successful initialization followed by a valid initialized notification; malformed or early notifications cannot authorize tool access. The optional notification metadata must be an object. The bounded lifecycle reference is runnable with `python3 formal/session_model.py`; it is not a proof of Rust execution or transport authentication.
