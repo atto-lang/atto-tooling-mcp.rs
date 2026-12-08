@@ -1,4 +1,5 @@
 mod input;
+mod facts;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -28,7 +29,16 @@ impl Session {
         }
         let method = method?;
         if method == "notifications/initialized" && id.is_none() {
-            self.ready = self.initialized;
+            // The notification has no method-specific parameters. Permit only
+            // an optional MCP metadata object; malformed input cannot arm tools.
+            let valid = match request.get("params") {
+                None => true,
+                Some(Value::Object(p)) => p.iter().all(|(k, v)| k == "_meta" && v.is_object()),
+                _ => false,
+            };
+            if valid && self.initialized {
+                self.ready = true;
+            }
             return None;
         }
         let id = id?.clone();
@@ -85,8 +95,7 @@ fn run() -> Result<(), String> {
         1024 * 1024,
     )
     .map_err(|e| e.to_string())?;
-    let facts: BTreeMap<String, String> =
-        serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let facts = facts::parse(&bytes).map_err(|e| e.to_string())?;
     let mut session = Session::default();
     let mut out = io::stdout().lock();
     let mut stdin = io::stdin().lock();
@@ -153,5 +162,28 @@ mod tests {
             session.handle(call, &facts).unwrap()["result"]["content"][0]["text"],
             "src/main.atto:7"
         );
+    }
+
+    #[test]
+    fn malformed_or_early_notification_does_not_arm_lookup() {
+        let facts = BTreeMap::from([("demo".into(), "source evidence".into())]);
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}"#;
+        let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lookup_fact","arguments":{"id":"demo"}}}"#;
+        let mut session = Session::default();
+        assert!(session.handle(ready, &facts).is_none());
+        assert!(session.handle(init, &facts).unwrap().get("result").is_some());
+        for invalid in [
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":null}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":[]}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"unexpected":true}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"_meta":false}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"notifications/initialized"}"#,
+        ] {
+            session.handle(invalid, &facts);
+            assert_eq!(session.handle(call, &facts).unwrap()["error"]["code"], -32002);
+        }
+        assert!(session.handle(ready, &facts).is_none());
+        assert_eq!(session.handle(call, &facts).unwrap()["result"]["content"][0]["text"], "source evidence");
     }
 }
