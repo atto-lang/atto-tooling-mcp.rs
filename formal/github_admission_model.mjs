@@ -1,14 +1,17 @@
 // Bounded GitHub API admission reference. Run: node formal/github_admission_model.mjs
 // Abstract model only: verified_delay/reset are trusted external events, not clock or API implementations.
-// One credit per epoch; two tickets, two epochs. Unknown dispatch retains its debit.
+// One credit per epoch; two tickets, two epochs, at most two throttle generations across both epochs. Unknown dispatch retains its debit.
 function verify() {
   // Finite reference, not a GitHub client. All quantities are abstract.
   const CAP = 1;
-  const initial = () => ({epoch:0,left:CAP,blocked:false,t:[0,0]});
+  const initial = () => ({epoch:0,left:CAP,blocked:false,gen:0,t:[0,0]});
   // 0 fresh, 1 reserved, 2 dispatched/unknown, 3 settled, 4 cancelled before send
   const actions = [];
   for(let e=0;e<2;e++) for(let i=0;i<2;i++) for(const op of ["reserve","dispatch","settle","cancel"]) actions.push({op,e,i});
-  for(let e=0;e<2;e++) for(const op of ["throttle","verified_delay","verified_reset"]) actions.push({op,e});
+  for(let e=0;e<2;e++) {
+    for(const op of ["throttle","verified_reset"]) actions.push({op,e});
+    for(let g=0;g<=2;g++) actions.push({op:"verified_delay",e,g});
+  }
   const key = s=>JSON.stringify(s);
   function step(s,a,mut="") {
     const n={...s,t:[...s.t]};
@@ -27,8 +30,8 @@ function verify() {
       case "cancel":
         if(t===1 || (mut==="cancel_unknown" && t===2)){n.t[a.i]=4;n.left++;}
         break;
-      case "throttle": n.blocked=true;break;
-      case "verified_delay": n.blocked=false;break;
+      case "throttle": if(s.gen<2){n.blocked=true;n.gen++;}break;
+      case "verified_delay": if(a.g===s.gen||mut==="stale_delay")n.blocked=false;break;
       case "verified_reset":
         if(s.epoch===0 && (s.t.every(x=>x!==1&&x!==2)||mut==="reset_pending")) {n.epoch=1;n.left=CAP;n.t=[0,0];}
         break;
@@ -42,7 +45,7 @@ function verify() {
     if(a.op==="cancel" && s.t[a.i]===2 && key(s)!==key(n)) return "unknown outcome refunded";
     if(a.op==="settle" && n.left!==s.left) return "dispatched cost refunded";
     if(n.epoch!==s.epoch && s.t.some(x=>x===1||x===2)) return "reset with unsettled obligations";
-    if(s.blocked&&!n.blocked&&!(a.op==="verified_delay"&&a.e===s.epoch))return "throttle cleared without verified delay";
+    if(s.blocked&&!n.blocked&&!(a.op==="verified_delay"&&a.e===s.epoch&&a.g===s.gen))return "throttle cleared without verified delay";
     return null;
   }
   function explore(mut="") {
@@ -55,7 +58,7 @@ function verify() {
     return {states:q.length,attempts};
   }
   const baseline=explore();if(baseline.bad)throw Error(JSON.stringify(baseline));
-  const mutants=["overspend","stale_epoch","dispatch_blocked","refund_sent","cancel_unknown","reset_pending"];
+  const mutants=["overspend","stale_epoch","dispatch_blocked","refund_sent","cancel_unknown","reset_pending","stale_delay"];
   const controls=mutants.map(m=>{const r=explore(m);if(!r.bad)throw Error("surviving mutant "+m);return {mutation:m,...r};});
   // A tenant's blocked/exhausted ledger never falls back to a different installation.
   const ledger=[initial(),initial()];
