@@ -1,9 +1,9 @@
 // Bounded GitHub API admission reference. Run: node formal/github_admission_model.mjs
 // Abstract model only: verified_delay/reset are trusted external events, not clock or API implementations.
-// One unit per ticket; two tickets, two epochs. Unknown dispatch retains its debit.
+// One credit per epoch; two tickets, two epochs. Unknown dispatch retains its debit.
 function verify() {
   // Finite reference, not a GitHub client. All quantities are abstract.
-  const CAP = 2;
+  const CAP = 1;
   const initial = () => ({epoch:0,left:CAP,blocked:false,t:[0,0]});
   // 0 fresh, 1 reserved, 2 dispatched/unknown, 3 settled, 4 cancelled before send
   const actions = [];
@@ -55,7 +55,7 @@ function verify() {
     return {states:q.length,attempts};
   }
   const baseline=explore();if(baseline.bad)throw Error(JSON.stringify(baseline));
-  const mutants=["stale_epoch","dispatch_blocked","refund_sent","cancel_unknown","reset_pending"];
+  const mutants=["overspend","stale_epoch","dispatch_blocked","refund_sent","cancel_unknown","reset_pending"];
   const controls=mutants.map(m=>{const r=explore(m);if(!r.bad)throw Error("surviving mutant "+m);return {mutation:m,...r};});
   // A tenant's blocked/exhausted ledger never falls back to a different installation.
   const ledger=[initial(),initial()];
