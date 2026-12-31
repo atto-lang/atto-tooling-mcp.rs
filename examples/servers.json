@@ -1,0 +1,10 @@
+{
+  "servers": [
+    {
+      "name": "index",
+      "command": ["atto-index", "serve", "--mcp", "--root", "."],
+      "tools": ["atto_index_callers", "atto_index_answer", "atto_index_match_log", "atto_index_runs"],
+      "timeout_seconds": 30
+    }
+  ]
+}

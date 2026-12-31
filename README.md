@@ -1,6 +1,6 @@
 # Atto tooling over MCP stdio
 
-Serves two kinds of tools over MCP stdio: exact lookups in an evidence index, and the AttoLang reference borrow checker. Start it with either or both.
+Serves three kinds of tools over MCP stdio: exact lookups in an evidence index, the AttoLang reference borrow checker, and tools forwarded to other local MCP servers such as atto-index. Start it with any of them.
 
 ## Evidence lookup
 
@@ -45,9 +45,33 @@ A check returns at most 200 findings per file. `omittedFindings` counts the rest
 
 The server runs the program that you name and passes it text on standard input. A client cannot choose the program, its options or a file to open; `path` is only a name shown in findings. The server does not start if the program is missing or is not a v1 checker. Each call is limited to 20 seconds and 8 MiB of output.
 
+## Forwarded tools
+
+```sh
+atto-index update .
+atto-tooling-mcp --index "$(command -v atto-index)" --index-root .
+```
+
+This starts `atto-index serve --mcp` beside the server and offers a short list of its tools: callers, callees, impact, the question catalog, log matching, recorded runs and index status. Tools that your atto-index build does not have are left out. The index stays optional, and it is never rebuilt by a call.
+
+Any other MCP server over stdio is added with a file, `--servers FILE`. See [examples/servers.json](examples/servers.json):
+
+| Key | Meaning |
+| --- | --- |
+| `name` | Shown in errors |
+| `command` | Program and arguments, started without a shell |
+| `tools` | The tools to offer. Nothing else on that server can be reached |
+| `timeout_seconds` | 1 to 600, 30 if left out |
+
+- The operator chooses every program and tool. A client sends arguments only.
+- A tool that its server marks as writing or destructive is refused. A server that marks nothing is taken at its word, so list only tools you want agents to use.
+- The server does not start if a program is missing, a listed tool does not exist, or two sources offer the same tool name.
+- A server that stops or takes too long fails that one call, and is started again for the next.
+- Arguments are limited to 60 KiB and answers to 8 MiB.
+
 ## Current scope
 
-Indexes are local, fixed at startup and read-only. The borrow checker runs once per call and keeps no state except the optional history. Index generation, coverage adapters and HTTP transport are future work. See the [MCP stdio specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
+Indexes are local, fixed at startup and read-only. The borrow checker runs once per call and keeps no state except the optional history. Coverage adapters and HTTP transport are future work. See the [MCP stdio specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports).
 
 ## Input limits
 
