@@ -1,9 +1,10 @@
 mod checker;
 mod input;
 mod facts;
+mod upstream;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     io::{self, BufRead, Read, Write},
     process::ExitCode,
@@ -14,6 +15,23 @@ use std::{
 struct Sources {
     facts: Option<BTreeMap<String, String>>,
     checker: Option<checker::Checker>,
+    upstreams: Vec<upstream::Upstream>,
+}
+
+impl Sources {
+    fn tools(&self) -> Vec<Value> {
+        let mut tools = Vec::new();
+        if self.facts.is_some() {
+            tools.push(json!({"name":"lookup_fact","description":"Read an exact evidence ID from the local index","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+        }
+        if let Some(checker) = &self.checker {
+            tools.extend(checker.tools());
+        }
+        for server in &self.upstreams {
+            tools.extend_from_slice(server.tools());
+        }
+        tools
+    }
 }
 
 #[derive(Default)]
@@ -66,16 +84,7 @@ impl Session {
             }
             "ping" => json!({}),
             _ if !self.ready => return Some(error(id, -32002, "session not initialized")),
-            "tools/list" => {
-                let mut tools = Vec::new();
-                if sources.facts.is_some() {
-                    tools.push(json!({"name":"lookup_fact","description":"Read an exact evidence ID from the local index","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
-                }
-                if let Some(checker) = &sources.checker {
-                    tools.extend(checker.tools());
-                }
-                json!({"tools":tools})
-            }
+            "tools/list" => json!({"tools":sources.tools()}),
             "tools/call" if sources.facts.is_some() && request["params"]["name"] == "lookup_fact" => {
                 let Some(arguments) = request["params"]["arguments"]
                     .as_object()
@@ -97,11 +106,15 @@ impl Session {
             }
             "tools/call" => {
                 let params = &request["params"];
+                let (name, arguments) = (params["name"].as_str().unwrap_or(""), &params["arguments"]);
                 let outcome = sources
                     .checker
                     .as_ref()
-                    .zip(params["name"].as_str())
-                    .and_then(|(checker, name)| checker.call(name, &params["arguments"]));
+                    .and_then(|checker| checker.call(name, arguments))
+                    .or_else(|| {
+                        let mut servers = sources.upstreams.iter();
+                        servers.find_map(|server| server.call(name, arguments))
+                    });
                 match outcome {
                     Some(Ok(result)) => result,
                     Some(Err(message)) => return Some(error(id, -32602, &message)),
@@ -114,14 +127,18 @@ impl Session {
     }
 }
 const USAGE: &str =
-    "usage: atto-tooling-mcp [FACTS.json] [--borrow-checker PATH [--borrow-db FILE]]";
+    "usage: atto-tooling-mcp [FACTS.json] [--borrow-checker PATH [--borrow-db FILE]] [--index PATH [--index-root DIR]] [--servers FILE]";
 
 fn sources(mut args: impl Iterator<Item = OsString>) -> Result<Sources, String> {
     let (mut facts, mut program, mut database) = (None, None, None);
+    let (mut index, mut index_root, mut servers) = (None, None, None);
     while let Some(arg) = args.next() {
         let slot = match arg.to_str() {
             Some("--borrow-checker") => &mut program,
             Some("--borrow-db") => &mut database,
+            Some("--index") => &mut index,
+            Some("--index-root") => &mut index_root,
+            Some("--servers") => &mut servers,
             Some(option) if option.starts_with("--") => return Err(USAGE.into()),
             _ => {
                 if facts.replace(arg).is_some() {
@@ -136,7 +153,9 @@ fn sources(mut args: impl Iterator<Item = OsString>) -> Result<Sources, String> 
         }
         *slot = value;
     }
-    if (facts.is_none() && program.is_none()) || (program.is_none() && database.is_some()) {
+    let none = facts.is_none() && program.is_none() && index.is_none() && servers.is_none();
+    if none || (program.is_none() && database.is_some()) || (index.is_none() && index_root.is_some())
+    {
         return Err(USAGE.into());
     }
     let facts = facts.map(|path| {
@@ -145,10 +164,23 @@ fn sources(mut args: impl Iterator<Item = OsString>) -> Result<Sources, String> 
         facts::parse(&bytes).map_err(|e| e.to_string())
     });
     let checker = program.map(|program| checker::Checker::connect(program, database));
-    Ok(Sources {
+    let index = index.map(|program| upstream::Upstream::index(program, index_root));
+    let mut upstreams: Vec<_> = index.transpose()?.into_iter().collect();
+    if let Some(file) = servers {
+        upstreams.extend(upstream::from_file(file)?);
+    }
+    let sources = Sources {
         facts: facts.transpose()?,
         checker: checker.transpose()?,
-    })
+        upstreams,
+    };
+    let mut names = BTreeSet::new();
+    for tool in sources.tools() {
+        if !names.insert(tool["name"].to_string()) {
+            return Err(format!("two sources offer the tool {}", tool["name"]));
+        }
+    }
+    Ok(sources)
 }
 fn run() -> Result<(), String> {
     let sources = sources(std::env::args_os().skip(1))?;
@@ -203,6 +235,7 @@ mod tests {
         let facts = Sources {
             facts: Some(BTreeMap::from([("demo".into(), "src/main.atto:7".into())])),
             checker: None,
+            upstreams: Vec::new(),
         };
         let mut session = Session::default();
         let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lookup_fact","arguments":{"id":"demo"}}}"#;
@@ -233,6 +266,7 @@ mod tests {
         let facts = Sources {
             facts: Some(BTreeMap::from([("demo".into(), "source evidence".into())])),
             checker: None,
+            upstreams: Vec::new(),
         };
         let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}"#;
         let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
