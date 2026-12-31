@@ -24,3 +24,7 @@ jobs:
         run: |
           cargo test --locked
           cargo test --locked --release
+      - name: Contract with the real borrow checker
+        run: |
+          cargo install --locked --root "$RUNNER_TEMP/checker" --git https://github.com/atto-lang/atto-borrow-checker.rs --rev 8792f0eb3459b3a837327174c9ab2af5c28b6384 atto-borrow-check
+          ATTO_BORROW_CHECK="$RUNNER_TEMP/checker/bin/atto-borrow-check" cargo test --locked --test borrow_checker -- --ignored

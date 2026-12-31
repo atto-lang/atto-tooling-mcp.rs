@@ -1,11 +1,20 @@
+mod checker;
 mod input;
 mod facts;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     io::{self, BufRead, Read, Write},
     process::ExitCode,
 };
+
+/// What the operator chose to serve; each part brings its own tools.
+#[derive(Default)]
+struct Sources {
+    facts: Option<BTreeMap<String, String>>,
+    checker: Option<checker::Checker>,
+}
 
 #[derive(Default)]
 struct Session {
@@ -13,7 +22,7 @@ struct Session {
     ready: bool,
 }
 impl Session {
-    fn handle(&mut self, text: &str, facts: &BTreeMap<String, String>) -> Option<Value> {
+    fn handle(&mut self, text: &str, sources: &Sources) -> Option<Value> {
         let error = |id: Value, code: i64, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
         let request = match serde_json::from_str::<Value>(text) {
             Ok(v) => v,
@@ -58,9 +67,16 @@ impl Session {
             "ping" => json!({}),
             _ if !self.ready => return Some(error(id, -32002, "session not initialized")),
             "tools/list" => {
-                json!({"tools":[{"name":"lookup_fact","description":"Read an exact evidence ID from the local index","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"annotations":{"readOnlyHint":true}}]})
+                let mut tools = Vec::new();
+                if sources.facts.is_some() {
+                    tools.push(json!({"name":"lookup_fact","description":"Read an exact evidence ID from the local index","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"annotations":{"readOnlyHint":true}}));
+                }
+                if let Some(checker) = &sources.checker {
+                    tools.extend(checker.tools());
+                }
+                json!({"tools":tools})
             }
-            "tools/call" if request["params"]["name"] == "lookup_fact" => {
+            "tools/call" if sources.facts.is_some() && request["params"]["name"] == "lookup_fact" => {
                 let Some(arguments) = request["params"]["arguments"]
                     .as_object()
                     .filter(|a| a.len() == 1)
@@ -70,7 +86,7 @@ impl Session {
                 let Some(key) = arguments.get("id").and_then(Value::as_str) else {
                     return Some(error(id, -32602, "expected string id"));
                 };
-                match facts.get(key) {
+                match sources.facts.as_ref().and_then(|facts| facts.get(key)) {
                     Some(value) => {
                         json!({"content":[{"type":"text","text":value}],"isError":false})
                     }
@@ -79,30 +95,75 @@ impl Session {
                     }
                 }
             }
-            "tools/call" => return Some(error(id, -32602, "unknown tool")),
+            "tools/call" => {
+                let params = &request["params"];
+                let outcome = sources
+                    .checker
+                    .as_ref()
+                    .zip(params["name"].as_str())
+                    .and_then(|(checker, name)| checker.call(name, &params["arguments"]));
+                match outcome {
+                    Some(Ok(result)) => result,
+                    Some(Err(message)) => return Some(error(id, -32602, &message)),
+                    None => return Some(error(id, -32602, "unknown tool")),
+                }
+            }
             _ => return Some(error(id, -32601, "method not found")),
         };
         Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
     }
 }
+const USAGE: &str =
+    "usage: atto-tooling-mcp [FACTS.json] [--borrow-checker PATH [--borrow-db FILE]]";
+
+fn sources(mut args: impl Iterator<Item = OsString>) -> Result<Sources, String> {
+    let (mut facts, mut program, mut database) = (None, None, None);
+    while let Some(arg) = args.next() {
+        let slot = match arg.to_str() {
+            Some("--borrow-checker") => &mut program,
+            Some("--borrow-db") => &mut database,
+            Some(option) if option.starts_with("--") => return Err(USAGE.into()),
+            _ => {
+                if facts.replace(arg).is_some() {
+                    return Err(USAGE.into());
+                }
+                continue;
+            }
+        };
+        let value = args.next().filter(|value| !value.is_empty());
+        if slot.is_some() || value.is_none() {
+            return Err(USAGE.into());
+        }
+        *slot = value;
+    }
+    if (facts.is_none() && program.is_none()) || (program.is_none() && database.is_some()) {
+        return Err(USAGE.into());
+    }
+    let facts = facts.map(|path| {
+        let file = input::open_file(path).map_err(|e| e.to_string())?;
+        let bytes = input::bytes(file, 1024 * 1024).map_err(|e| e.to_string())?;
+        facts::parse(&bytes).map_err(|e| e.to_string())
+    });
+    let checker = program.map(|program| checker::Checker::connect(program, database));
+    Ok(Sources {
+        facts: facts.transpose()?,
+        checker: checker.transpose()?,
+    })
+}
 fn run() -> Result<(), String> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let [path] = args.as_slice() else {
-        return Err("usage: atto-tooling-mcp FACTS.json".into());
+    let sources = sources(std::env::args_os().skip(1))?;
+    // Source files and MIR need more room than a fact lookup.
+    let limit = match sources.checker {
+        Some(_) => 4 * 1024 * 1024,
+        None => 64 * 1024,
     };
-    let bytes = input::bytes(
-        input::open_file(path).map_err(|e| e.to_string())?,
-        1024 * 1024,
-    )
-    .map_err(|e| e.to_string())?;
-    let facts = facts::parse(&bytes).map_err(|e| e.to_string())?;
     let mut session = Session::default();
     let mut out = io::stdout().lock();
     let mut stdin = io::stdin().lock();
     let mut buffer = Vec::new();
-    while read_record(&mut stdin, &mut buffer, 64 * 1024).map_err(|e| e.to_string())? {
+    while read_record(&mut stdin, &mut buffer, limit).map_err(|e| e.to_string())? {
         let line = std::str::from_utf8(&buffer).map_err(|e| e.to_string())?;
-        if let Some(response) = session.handle(line, &facts) {
+        if let Some(response) = session.handle(line, &sources) {
             writeln!(out, "{response}")
                 .and_then(|_| out.flush())
                 .map_err(|e| e.to_string())?;
@@ -139,7 +200,10 @@ mod tests {
     use super::*;
     #[test]
     fn returns_evidence_after_initialization() {
-        let facts = BTreeMap::from([("demo".into(), "src/main.atto:7".into())]);
+        let facts = Sources {
+            facts: Some(BTreeMap::from([("demo".into(), "src/main.atto:7".into())])),
+            checker: None,
+        };
         let mut session = Session::default();
         let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lookup_fact","arguments":{"id":"demo"}}}"#;
         assert_eq!(
@@ -166,7 +230,10 @@ mod tests {
 
     #[test]
     fn malformed_or_early_notification_does_not_arm_lookup() {
-        let facts = BTreeMap::from([("demo".into(), "source evidence".into())]);
+        let facts = Sources {
+            facts: Some(BTreeMap::from([("demo".into(), "source evidence".into())])),
+            checker: None,
+        };
         let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}"#;
         let ready = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lookup_fact","arguments":{"id":"demo"}}}"#;
