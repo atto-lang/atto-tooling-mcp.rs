@@ -16,6 +16,8 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_OUTPUT: usize = 8 * 1024 * 1024;
 const MAX_NAME: usize = 1024;
+/// Findings returned per file. The summary still counts all of them.
+const MAX_FINDINGS: usize = 200;
 
 pub struct Checker {
     program: OsString,
@@ -186,10 +188,25 @@ impl Checker {
             });
         }
         match serde_json::from_slice::<Value>(&done.stdout) {
-            Ok(reply) if reply["schema"] == schema => success(reply),
+            Ok(reply) if reply["schema"] == schema => success(shorten(reply)),
             _ => failure("borrow checker gave an unreadable answer"),
         }
     }
+}
+
+/// Keep an answer small enough to read, and say how much was left out.
+fn shorten(mut reply: Value) -> Value {
+    for file in reply["files"].as_array_mut().into_iter().flatten() {
+        let Some(findings) = file["findings"].as_array_mut() else {
+            continue;
+        };
+        let omitted = findings.len().saturating_sub(MAX_FINDINGS);
+        if omitted > 0 {
+            findings.truncate(MAX_FINDINGS);
+            file["omittedFindings"] = omitted.into();
+        }
+    }
+    reply
 }
 
 fn success(reply: Value) -> Value {

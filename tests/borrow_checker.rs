@@ -264,10 +264,20 @@ fn works_with_the_real_checker() {
             ("verify_borrow_mir", json!({"mir":{}})),
             ("explain_borrow_code", json!({"code":"E_MOVED"})),
             ("list_borrow_runs", json!({})),
+            (
+                "check_borrow_source",
+                json!({"source":"fnc f(take! Item x): void { }\n".repeat(500)}),
+            ),
         ],
     );
     let _ = std::fs::remove_file(&database);
     let answer = |at: usize| &all[at]["result"]["structuredContent"];
+    // A long list is cut short, and the totals still cover all of it.
+    let many = &answer(7)["files"][0];
+    assert_eq!(many["findings"].as_array().unwrap().len(), 200);
+    assert_eq!(many["omittedFindings"], 300);
+    assert_eq!(answer(7)["summary"]["errors"], 500);
+    assert!(answer(1)["files"][0]["omittedFindings"].is_null());
     let finding = &answer(1)["files"][0]["findings"][0];
     assert_eq!(
         (&finding["code"], &finding["line"]),

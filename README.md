@@ -41,7 +41,7 @@ atto-tooling-mcp --borrow-checker "$(command -v atto-borrow-check)" --borrow-db 
 | `explain_borrow_code` | `code`, such as `E_MOVED` | The reason, an example and the atto-spec document, where known |
 | `list_borrow_runs` | optional `limit` | Recorded runs, newest first. Offered only with `--borrow-db` |
 
-Findings are a normal answer. `isError` is true only when the checker could not answer. A clean `check_borrow_source` does not prove a program safe, and each Atto compiler still does its own borrow checking.
+A check returns at most 200 findings per file. `omittedFindings` counts the rest, and the summary totals cover all of them. Findings are a normal answer. `isError` is true only when the checker could not answer. A clean `check_borrow_source` does not prove a program safe, and each Atto compiler still does its own borrow checking.
 
 The server runs the program that you name and passes it text on standard input. A client cannot choose the program, its options or a file to open; `path` is only a name shown in findings. The server does not start if the program is missing or is not a v1 checker. Each call is limited to 20 seconds and 8 MiB of output.
 
