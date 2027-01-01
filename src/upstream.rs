@@ -260,6 +260,10 @@ impl Live {
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            // A continuously readable notification stream must not extend a call.
+            if left.is_zero() {
+                return Err(format!("no answer within {} s", timeout.as_secs_f32()));
+            }
             let line = self.replies.recv_timeout(left).map_err(|e| match e {
                 mpsc::RecvTimeoutError::Timeout => {
                     format!("no answer within {} s", timeout.as_secs_f32())
@@ -267,10 +271,19 @@ impl Live {
                 mpsc::RecvTimeoutError::Disconnected => "stopped without an answer".into(),
             })??;
             let mut reply: Value =
-                serde_json::from_slice(&line).map_err(|_| "sent something other than JSON")?;
+                crate::strict_json::parse(std::str::from_utf8(&line).map_err(|_| "invalid UTF-8")?)
+                    .map_err(|_| "invalid or ambiguous JSON")?;
             // Notifications and requests from the server need no answer here.
             if reply["id"] != id || reply.get("method").is_some() {
                 continue;
+            }
+            if reply["jsonrpc"] != "2.0"
+                || reply.get("result").is_some() == reply.get("error").is_some()
+                || reply.get("error").is_some_and(|e| {
+                    !e["code"].is_i64() || !e["message"].is_string()
+                })
+            {
+                return Err("invalid upstream response envelope".into());
             }
             return Ok(match reply.get("error") {
                 Some(error) => Err((
@@ -294,7 +307,8 @@ impl Drop for Live {
 pub fn from_file(path: OsString) -> Result<Vec<Upstream>, String> {
     let file = crate::input::open_file(path).map_err(|e| e.to_string())?;
     let bytes = crate::input::bytes(file, 1024 * 1024).map_err(|e| e.to_string())?;
-    let file: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let file: Value = crate::strict_json::parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
     let entries = only(&file, &["servers"])?["servers"]
         .as_array()
         .filter(|list| !list.is_empty() && list.len() <= MAX_SERVERS)
