@@ -44,6 +44,9 @@ impl Sources {
         if self.checker.is_some() {
             text.push("check_borrow_source applies the reference borrow rules to one file; give the workspace path as `path`. No findings does not prove a program safe: the Atto compiler decides.");
         }
+        if self.upstreams.iter().any(|s| s.tools().iter().any(|t| t["name"] == "atto_index_diagnostics")) {
+            text.push("Use atto_index_diagnostics with code or unit and line. Pin generation on later pages. Compiler sites, candidate callers and observed rejections have different evidence. Empty results do not establish absence.");
+        }
         if self.checker.is_some() && locate {
             text.push("Pass its findings unchanged to atto_index_locate to get the function each one is in and the tests to run.");
         }
