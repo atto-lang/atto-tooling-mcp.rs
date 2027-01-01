@@ -32,6 +32,25 @@ impl Sources {
         }
         tools
     }
+
+    /// How the offered tools work together, for the client's model.
+    fn instructions(&self) -> Option<String> {
+        let locate = self
+            .upstreams
+            .iter()
+            .any(|s| s.tools().iter().any(|t| t["name"] == "atto_index_locate"));
+        let mut text = Vec::new();
+        if self.checker.is_some() {
+            text.push("check_borrow_source applies the reference borrow rules to one file; give the workspace path as `path`. No findings does not prove a program safe: the Atto compiler decides.");
+        }
+        if self.checker.is_some() && locate {
+            text.push("Pass its findings unchanged to atto_index_locate to get the function each one is in and the tests to run.");
+        }
+        if locate {
+            text.push("Files the compiler rejects have no compiler facts: for those use atto_index_about, atto_index_search and atto_index_locate. The index is not updated by these tools; atto_index_status says what it covers.");
+        }
+        (!text.is_empty()).then(|| text.join(" "))
+    }
 }
 
 #[derive(Default)]
@@ -80,7 +99,11 @@ impl Session {
                     return Some(error(id, -32602, "invalid initialize parameters"));
                 }
                 self.initialized = true;
-                json!({"protocolVersion":"2025-11-25","serverInfo":{"name":"atto-tooling-mcp","version":"0.1.0"},"capabilities":{"tools":{}}})
+                let mut hello = json!({"protocolVersion":"2025-11-25","serverInfo":{"name":"atto-tooling-mcp","version":"0.1.0"},"capabilities":{"tools":{}}});
+                if let Some(text) = sources.instructions() {
+                    hello["instructions"] = json!(text);
+                }
+                hello
             }
             "ping" => json!({}),
             _ if !self.ready => return Some(error(id, -32002, "session not initialized")),
