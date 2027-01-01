@@ -184,6 +184,8 @@ fn the_real_index_answers() {
             ("atto_index_callers", json!({"target":"nothing"})),
             ("atto_index_locate", json!({"text":"a.atto:1:1: E_SYNTAX x"})),
             ("atto_index_races", json!({})),
+            ("atto_index_diagnostics", json!({"code":"E_SYNTAX"})),
+            ("atto_index_diagnostics", json!({"unit":"a.atto","line":1})),
         ],
     );
     std::fs::remove_dir_all(&root).unwrap();
@@ -198,6 +200,53 @@ fn the_real_index_answers() {
     assert_eq!(all[2]["result"]["isError"], true, "{}", all[2]);
     assert_eq!(all[3]["result"]["isError"], false, "{}", all[3]);
     assert!(text(&all[3]).contains("E_SYNTAX"), "{}", all[3]);
+    let reverse = &all[5]["result"]["structuredContent"];
+    let forward = &all[6]["result"]["structuredContent"];
+    assert_eq!(reverse["items"][0]["basis"], "compiler_rejection", "{}", all[5]);
+    assert_eq!(reverse["items"], forward["items"]);
+    assert_eq!(reverse["generation"], forward["generation"]);
     // Nothing is stored yet; the answer says how to get it.
     assert!(text(&all[4]).contains("atto test --race"), "{}", all[4]);
+}
+
+#[test]
+fn restart_cannot_change_the_approved_schema() {
+    let marker = File::new("restart-marker", json!([]));
+    let script = r#"
+        read -r init
+        echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}'
+        read -r ready
+        read -r list
+        if grep -q servers "$1"; then
+            echo changed > "$1"
+            echo '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"probe","inputSchema":{"type":"object"}}]}}'
+            read -r call
+            exit 1
+        fi
+        echo '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"probe","inputSchema":{"type":"object","required":["new"]}}]}}'
+        if read -r call; then echo dispatched > "$1"; fi
+    "#;
+    let cfg = File::new("changed", json!([{"name":"fixture","command":["sh","-c",script,"fixture",marker.path()],"tools":["probe"],"timeout_seconds":3}]));
+    let all = replies(&["--servers",cfg.path()], &[("probe",json!({})),("probe",json!({}))]);
+    assert!(text(&all[2]).contains("catalog changed"));
+    assert_eq!(std::fs::read_to_string(marker.path()).unwrap().trim(),"changed");
+}
+
+#[test]
+fn ambiguous_catalogs_fail_before_dispatch() {
+    for (i,page) in [
+        r#"{"tools":[{"name":"p","inputSchema":{}},{"name":"p","inputSchema":{}}]}"#,
+        r#"{"tools":[{"name":"p","inputSchema":{},"annotations":{"readOnlyHint":"true"}}]}"#,
+        r#"{"tools":[{"name":"p","inputSchema":{}}],"nextCursor":42}"#,
+    ].iter().enumerate() {
+        let script = r#"
+            read -r init
+            echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}'
+            read -r ready
+            read -r list
+            printf '{"jsonrpc":"2.0","id":1,"result":%s}\n' "$1"
+        "#;
+        let cfg = File::new(&format!("bad-{i}"),json!([{"name":"fixture","command":["sh","-c",script,"fixture",page],"tools":["p"]}]));
+        assert!(refusal(&["--servers",cfg.path()]).contains("server fixture:"));
+    }
 }

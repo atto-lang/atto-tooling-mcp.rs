@@ -47,6 +47,7 @@ const INDEX_TOOLS: &[&str] = &[
     "atto_index_run_diff",
     "atto_index_run_function",
     "atto_index_status",
+    "atto_index_diagnostics",
 ];
 
 pub struct Upstream {
@@ -85,22 +86,48 @@ impl Upstream {
     ) -> Result<Self, String> {
         let fail = |e: String| format!("server {name}: {e}");
         let mut live = Live::start(&command, timeout).map_err(fail)?;
+        let tools = Self::discover(&mut live, wanted.as_deref(), timeout).map_err(fail)?;
+        Ok(Self { name, command, timeout, tools, live: RefCell::new(Some(live)) })
+    }
+
+    fn discover(live: &mut Live, wanted: Option<&[String]>, timeout: Duration) -> Result<Vec<Value>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut bytes = 0usize;
+        let mut cursors = BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut offered = Vec::new();
         let mut cursor: Option<Value> = None;
         for _ in 0..100 {
             let params = cursor.take().map_or(json!({}), |c| json!({"cursor":c}));
-            let page = live
-                .ask("tools/list", params, timeout)
-                .map_err(fail)?
-                .map_err(|e| fail(e.1))?;
+            let left = deadline.checked_duration_since(Instant::now()).ok_or("catalog timeout")?;
+            let page = live.ask("tools/list", params, left)?.map_err(|e| e.1)?;
+            bytes += page.to_string().len();
+            if bytes > MAX_REPLY {
+                return Err("catalog byte limit exceeded".into());
+            }
             let Some(tools) = page["tools"].as_array() else {
-                return Err(fail("no tool list".into()));
+                return Err("no tool list".into());
             };
-            offered.extend(tools.iter().cloned());
+            if offered.len() + tools.len() > 1024 {
+                return Err("catalog tool limit exceeded".into());
+            }
+            for tool in tools {
+                let name = tool["name"].as_str().ok_or("missing tool name")?;
+                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control)
+                    || !seen.insert(name.to_owned())
+                {
+                    return Err("invalid or duplicate tool name".into());
+                }
+                offered.push(tool.clone());
+            }
             match &page["nextCursor"] {
                 Value::Null => break,
-                next => cursor = Some(next.clone()),
+                Value::String(next) if !next.is_empty() && next.len() <= 4096 && cursors.insert(next.clone()) => cursor = Some(json!(next)),
+                _ => return Err("invalid or repeated catalog cursor".into()),
             }
+        }
+        if cursor.is_some() {
+            return Err("incomplete tool catalog".into());
         }
         let find = |tool: &str| offered.iter().find(|t| t["name"] == tool);
         let mut tools = Vec::new();
@@ -109,26 +136,23 @@ impl Upstream {
             None => INDEX_TOOLS.iter().copied().filter(|t| find(t).is_some()).collect(),
         };
         for tool in names {
-            let found = find(tool).ok_or_else(|| fail(format!("has no tool {tool}")))?;
+            let found = find(tool).ok_or_else(|| format!("has no tool {tool}"))?;
             let hints = &found["annotations"];
-            if hints["readOnlyHint"] == false || hints["destructiveHint"] == true {
-                return Err(fail(format!("tool {tool} is not read-only")));
+            if (found.get("annotations").is_some() && !hints.is_object())
+                || hints.get("readOnlyHint").is_some_and(|v| v.as_bool() != Some(true))
+                || hints.get("destructiveHint").is_some_and(|v| v.as_bool() != Some(false))
+            {
+                return Err(format!("tool {tool} is not read-only"));
             }
             if !found["inputSchema"].is_object() {
-                return Err(fail(format!("tool {tool} has no input schema")));
+                return Err(format!("tool {tool} has no input schema"));
             }
             tools.push(found.clone());
         }
         if tools.is_empty() {
-            return Err(fail("has none of the expected tools".into()));
+            return Err("has none of the expected tools".into());
         }
-        Ok(Self {
-            name,
-            command,
-            timeout,
-            tools,
-            live: RefCell::new(Some(live)),
-        })
+        Ok(tools)
     }
 
     pub fn tools(&self) -> &[Value] {
@@ -157,7 +181,14 @@ impl Upstream {
         let mut live = match slot.take() {
             Some(live) => live,
             None => match Live::start(&self.command, self.timeout) {
-                Ok(live) => live,
+                Ok(mut live) => {
+                    // Reconnect only after rechecking the operator-selected surface.
+                    let names: Vec<_> = self.tools.iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+                    match Self::discover(&mut live, Some(&names), self.timeout) {
+                        Ok(tools) if tools == self.tools => live,
+                        _ => return Some(Ok(failure("upstream tool catalog changed or unavailable"))),
+                    }
+                }
                 Err(e) => return Some(Ok(failure(&format!("server {}: {e}", self.name)))),
             },
         };
@@ -201,7 +232,7 @@ impl Live {
                 }
             }
         });
-        let (incoming, replies) = mpsc::sync_channel(16);
+        let (incoming, replies) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let Some(stdout) = stdout else { return };
             let mut stdout = BufReader::new(stdout);
@@ -228,7 +259,7 @@ impl Live {
         let reply = live
             .ask("initialize", hello, timeout)?
             .map_err(|(_, message)| message)?;
-        if !reply["protocolVersion"].is_string() {
+        if !reply["protocolVersion"].is_string() || !reply["capabilities"]["tools"].is_object() {
             return Err("is not an MCP server".into());
         }
         live.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
@@ -260,6 +291,10 @@ impl Live {
         let deadline = Instant::now() + timeout;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
+            // A continuously readable notification stream must not extend a call.
+            if left.is_zero() {
+                return Err(format!("no answer within {} s", timeout.as_secs_f32()));
+            }
             let line = self.replies.recv_timeout(left).map_err(|e| match e {
                 mpsc::RecvTimeoutError::Timeout => {
                     format!("no answer within {} s", timeout.as_secs_f32())
@@ -267,10 +302,19 @@ impl Live {
                 mpsc::RecvTimeoutError::Disconnected => "stopped without an answer".into(),
             })??;
             let mut reply: Value =
-                serde_json::from_slice(&line).map_err(|_| "sent something other than JSON")?;
+                crate::strict_json::parse(std::str::from_utf8(&line).map_err(|_| "invalid UTF-8")?)
+                    .map_err(|_| "sent something other than JSON or ambiguous JSON")?;
             // Notifications and requests from the server need no answer here.
             if reply["id"] != id || reply.get("method").is_some() {
                 continue;
+            }
+            if reply["jsonrpc"] != "2.0"
+                || reply.get("result").is_some() == reply.get("error").is_some()
+                || reply.get("error").is_some_and(|e| {
+                    !e["code"].is_i64() || !e["message"].is_string()
+                })
+            {
+                return Err("invalid upstream response envelope".into());
             }
             return Ok(match reply.get("error") {
                 Some(error) => Err((
@@ -294,7 +338,8 @@ impl Drop for Live {
 pub fn from_file(path: OsString) -> Result<Vec<Upstream>, String> {
     let file = crate::input::open_file(path).map_err(|e| e.to_string())?;
     let bytes = crate::input::bytes(file, 1024 * 1024).map_err(|e| e.to_string())?;
-    let file: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let file: Value = crate::strict_json::parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
     let entries = only(&file, &["servers"])?["servers"]
         .as_array()
         .filter(|list| !list.is_empty() && list.len() <= MAX_SERVERS)

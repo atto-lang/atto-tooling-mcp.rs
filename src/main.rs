@@ -1,3 +1,4 @@
+mod strict_json;
 mod checker;
 mod input;
 mod facts;
@@ -43,6 +44,9 @@ impl Sources {
         if self.checker.is_some() {
             text.push("check_borrow_source applies the reference borrow rules to one file; give the workspace path as `path`. No findings does not prove a program safe: the Atto compiler decides.");
         }
+        if self.upstreams.iter().any(|s| s.tools().iter().any(|t| t["name"] == "atto_index_diagnostics")) {
+            text.push("Use atto_index_diagnostics with code or unit and line. Pin generation on later pages. Compiler sites, candidate callers and observed rejections have different evidence. Empty results do not establish absence.");
+        }
         if self.checker.is_some() && locate {
             text.push("Pass its findings unchanged to atto_index_locate to get the function each one is in and the tests to run.");
         }
@@ -61,14 +65,16 @@ struct Session {
 impl Session {
     fn handle(&mut self, text: &str, sources: &Sources) -> Option<Value> {
         let error = |id: Value, code: i64, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
-        let request = match serde_json::from_str::<Value>(text) {
+        let request = match strict_json::parse(text) {
             Ok(v) => v,
             Err(_) => return Some(error(Value::Null, -32700, "parse error")),
         };
         let id = request.get("id");
         let method = request.get("method").and_then(Value::as_str);
         if request["jsonrpc"] != "2.0"
-            || method.is_none()
+            || method.is_none_or(str::is_empty)
+            || request.get("result").is_some()
+            || request.get("error").is_some()
             || id.is_some_and(|v| !(v.is_i64() || v.is_u64() || v.is_string()))
         {
             return Some(error(Value::Null, -32600, "invalid request"));
@@ -88,6 +94,17 @@ impl Session {
             return None;
         }
         let id = id?.clone();
+        if request.get("params").is_some_and(|v| !v.is_object()) {
+            return Some(error(id, -32602, "invalid parameters"));
+        }
+        // The proxy historically treats null arguments as omitted.
+        if method == "tools/call"
+            && request["params"]
+                .get("arguments")
+                .is_some_and(|v| !v.is_null() && !v.is_object())
+        {
+            return Some(error(id, -32602, "arguments must be an object"));
+        }
         let result = match method {
             "initialize" if !self.initialized => {
                 let params = &request["params"];
@@ -282,6 +299,19 @@ mod tests {
             session.handle(call, &facts).unwrap()["result"]["content"][0]["text"],
             "src/main.atto:7"
         );
+    }
+
+    #[test]
+    fn ambiguous_frames_do_not_activate_tools() {
+        let sources = Sources { facts: None, checker: None, upstreams: Vec::new() };
+        let mut session = Session { initialized: true, ready: false };
+        for line in [
+            r#"{"jsonrpc":"2.0","method":"ping","\u006dethod":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","result":{}}"#,
+        ] {
+            assert!(session.handle(line, &sources).unwrap().get("error").is_some());
+            assert!(!session.ready);
+        }
     }
 
     #[test]
