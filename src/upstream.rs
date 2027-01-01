@@ -272,7 +272,7 @@ impl Live {
             })??;
             let mut reply: Value =
                 crate::strict_json::parse(std::str::from_utf8(&line).map_err(|_| "invalid UTF-8")?)
-                    .map_err(|_| "invalid or ambiguous JSON")?;
+                    .map_err(|_| "sent something other than JSON or ambiguous JSON")?;
             // Notifications and requests from the server need no answer here.
             if reply["id"] != id || reply.get("method").is_some() {
                 continue;
