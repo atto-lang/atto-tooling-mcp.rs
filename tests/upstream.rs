@@ -34,13 +34,18 @@ fn serve(args: &[&str], calls: &[(&str, Value)]) -> Output {
 
 /// The tool list, then one reply per call.
 fn replies(args: &[&str], calls: &[(&str, Value)]) -> Vec<Value> {
+    session(args, calls)[1..].to_vec()
+}
+
+/// The answer to `initialize`, the tool list, then one reply per call.
+fn session(args: &[&str], calls: &[(&str, Value)]) -> Vec<Value> {
     let output = serve(args, calls);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     let text = String::from_utf8(output.stdout).unwrap();
     let all: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(all.len(), calls.len() + 2, "{text}");
-    all[1..].to_vec()
+    all
 }
 
 fn refusal(args: &[&str]) -> String {
@@ -172,13 +177,27 @@ fn the_real_index_answers() {
     let db = root.join(".atto/index/static.sqlite");
     let made = Command::new(&program).arg("ingest").arg(&facts).arg("--db").arg(&db).output().unwrap();
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-    let all = replies(
+    let all = session(
         &["--index", &program, "--index-root", root.to_str().unwrap()],
-        &[("atto_index_status", json!({})), ("atto_index_callers", json!({"target":"nothing"}))],
+        &[
+            ("atto_index_status", json!({})),
+            ("atto_index_callers", json!({"target":"nothing"})),
+            ("atto_index_locate", json!({"text":"a.atto:1:1: E_SYNTAX x"})),
+            ("atto_index_races", json!({})),
+        ],
     );
     std::fs::remove_dir_all(&root).unwrap();
+    assert!(all[0]["result"]["instructions"].as_str().unwrap().contains("atto_index_locate"));
+    let all = &all[1..];
     let tools = all[0]["result"]["tools"].as_array().unwrap();
-    assert!((5..=13).contains(&tools.len()), "{tools:?}");
+    for name in ["about", "search", "outline", "locate", "callers", "what_if", "races", "status"] {
+        let name = format!("atto_index_{name}");
+        assert!(tools.iter().any(|t| t["name"] == name.as_str()), "{name} is not offered: {tools:?}");
+    }
     assert_eq!(all[1]["result"]["isError"], false, "{}", all[1]);
     assert_eq!(all[2]["result"]["isError"], true, "{}", all[2]);
+    assert_eq!(all[3]["result"]["isError"], false, "{}", all[3]);
+    assert!(text(&all[3]).contains("E_SYNTAX"), "{}", all[3]);
+    // Nothing is stored yet; the answer says how to get it.
+    assert!(text(&all[4]).contains("atto test --race"), "{}", all[4]);
 }

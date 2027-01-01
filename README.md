@@ -52,7 +52,9 @@ atto-index update .
 atto-tooling-mcp --index "$(command -v atto-index)" --index-root .
 ```
 
-This starts `atto-index serve --mcp` beside the server and offers a short list of its tools: callers, callees, impact, the question catalog, log matching, recorded runs and index status. Tools that your atto-index build does not have are left out. The index stays optional, and it is never rebuilt by a call.
+This starts `atto-index serve --mcp` beside the server and offers a short list of its tools: search, outline, callers, callees, paths, effects, impact, what-if, `atto_index_locate`, `atto_index_races`, the question catalog, log matching, recorded runs and index status. Tools that your atto-index build does not have are left out. The index stays optional, and it is never rebuilt by a call.
+
+With the borrow checker and the index together, check a file with `check_borrow_source` under its workspace path, then pass the findings, as they are, to `atto_index_locate` to get the function each one is in and the tests to run. The compiler rejects a file with a borrow error, so the index has no compiler facts for it: `atto_index_callers` and `atto_index_impact` then name the rejected file, while `atto_index_about`, `atto_index_search` and `atto_index_locate` still answer from its source. The server tells clients this in its `instructions`.
 
 Any other MCP server over stdio is added with a file, `--servers FILE`. See [examples/servers.json](examples/servers.json):
 
