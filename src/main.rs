@@ -91,12 +91,16 @@ impl Session {
             return None;
         }
         let id = id?.clone();
-        if request.get("params").is_some_and(|v| !v.is_object())
-            // The proxy historically treats null arguments as omitted.
-            || (method == "tools/call"
-                && request["params"].get("arguments").is_some_and(|v| !v.is_null() && !v.is_object()))
-        {
+        if request.get("params").is_some_and(|v| !v.is_object()) {
             return Some(error(id, -32602, "invalid parameters"));
+        }
+        // The proxy historically treats null arguments as omitted.
+        if method == "tools/call"
+            && request["params"]
+                .get("arguments")
+                .is_some_and(|v| !v.is_null() && !v.is_object())
+        {
+            return Some(error(id, -32602, "arguments must be an object"));
         }
         let result = match method {
             "initialize" if !self.initialized => {
